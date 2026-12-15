@@ -1,0 +1,369 @@
+#!/bin/zsh
+# ucd - Universal Clipboard doctor.
+#
+# Restarts the per-user agents behind macOS Universal Clipboard and checks
+# whether copy and paste between two Macs works. User level only: no sudo,
+# no system settings, no managed preferences. Only `ucd` (restart) changes
+# anything; `status`, `test --check` and `diag` only read.
+#
+# Clipboard content is never printed, except the tool's own UC-TEST marker.
+
+emulate -R zsh
+setopt no_unset pipe_fail extended_glob
+zmodload zsh/datetime
+
+readonly UCD_VERSION=0.1.0
+readonly UCD_NAME=universal-clipboard-doctor
+
+# zsh has a builtin named "log": always call the macOS tool by path.
+# UCD_LOG exists for the test suite only.
+LOG_CMD=${UCD_LOG:-/usr/bin/log}
+
+# Agent name -> launchd label in the gui/<uid> domain.
+typeset -gA AGENT_LABELS=(
+  pboard        com.apple.pboard
+  useractivityd com.apple.coreservices.useractivityd
+  sharingd      com.apple.sharingd
+)
+typeset -ga AGENTS=(pboard useractivityd sharingd)
+
+readonly PREF_DOMAIN=com.apple.coreservices.useractivityd
+readonly MARKER_PREFIX=UC-TEST
+# A remote clipboard is offered for about two minutes after the copy.
+readonly REMOTE_TTL=120
+readonly RESTART_TIMEOUT=15
+
+usage() {
+  cat <<EOF
+ucd $UCD_VERSION - Universal Clipboard doctor
+
+Usage:
+  ucd [restart]      restart pboard, useractivityd and sharingd (your own
+                     processes only) and check that all three run again
+  ucd status [--last DURATION]
+                     Handoff settings, Bluetooth, Wi-Fi, running agents and
+                     the clipboard transfers in the last DURATION (default 10m)
+  ucd test           put a marker on the clipboard to paste on the other Mac
+  ucd test --check   check whether the clipboard holds the other Mac's marker
+  ucd diag           write a read-only report to
+                     \$XDG_STATE_HOME/$UCD_NAME/
+  ucd --help | --version
+
+Exit status: 0 = fine, 1 = a check failed, 2 = usage error.
+EOF
+}
+
+die_usage() {
+  print -ru2 -- "ucd: $1"
+  print -ru2 -- "Run 'ucd --help' for usage."
+  exit 2
+}
+
+# XDG Base Directory: an unset, empty or relative value counts as unset.
+state_dir() {
+  local base=${XDG_STATE_HOME-}
+  [[ $base == /* ]] || base=$HOME/.local/state
+  print -r -- "$base/$UCD_NAME"
+}
+
+short_host() {
+  local h
+  h=$(hostname -s 2>/dev/null) || h=${HOST%%.*}
+  print -r -- "$h"
+}
+
+# PIDs of one of the user's own agents, space separated; empty if none.
+agent_pids() {
+  pgrep -x -u "$UID" "$1" 2>/dev/null | tr '\n' ' ' | sed 's/ *$//'
+}
+
+# Handoff preference: unset counts as allowed.
+handoff_pref() {
+  local v
+  if v=$(defaults -currentHost read "$PREF_DOMAIN" "$1" 2>/dev/null); then
+    [[ $v == (1|true|YES) ]] && print on || print off
+  else
+    print "on (unset)"
+  fi
+}
+
+bluetooth_state() {
+  local s
+  s=$(system_profiler SPBluetoothDataType 2>/dev/null \
+    | sed -n 's/^ *State: *//p' | head -1)
+  print -r -- "${s:-unknown}"
+}
+
+wifi_device() {
+  networksetup -listallhardwareports 2>/dev/null \
+    | awk '/^Hardware Port: (Wi-Fi|AirPort)$/ { getline; print $2; exit }'
+}
+
+wifi_state() {
+  local dev out
+  dev=$(wifi_device)
+  if [[ -z $dev ]]; then
+    print "no Wi-Fi device"
+    return
+  fi
+  out=$(networksetup -getairportpower "$dev" 2>/dev/null)
+  print -r -- "${${out##*: }:-unknown} ($dev)"
+}
+
+# --- restart ---------------------------------------------------------------
+
+# 0 if the agent runs and none of its old processes is left. SIGTERM lets
+# the agents exit gracefully, which can take a moment (useractivityd does).
+agent_restarted() {
+  local old=$2 pid
+  local -a now
+  now=(${=$(agent_pids "$1")})
+  (( $#now )) || return 1
+  for pid in ${=old}; do
+    (( ${now[(Ie)$pid]} )) && return 1
+  done
+  return 0
+}
+
+cmd_restart() {
+  local name label before now waited=0 kicked=0 failed=0 pending
+  typeset -A old_pids
+
+  for name in $AGENTS; do
+    old_pids[$name]=$(agent_pids "$name")
+  done
+
+  print "Restarting the Universal Clipboard agents ..."
+  for name in $AGENTS; do
+    killall -u "$USER" "$name" 2>/dev/null
+  done
+
+  # Wait until every agent runs as a new process. launchd brings most of
+  # them back on its own; pboard starts on demand, so after a short grace
+  # period ask launchd to start whatever is not running at all.
+  while (( waited < RESTART_TIMEOUT * 2 )); do
+    pending=0
+    for name in $AGENTS; do
+      agent_restarted "$name" "${old_pids[$name]}" || (( pending++ ))
+    done
+    (( pending == 0 )) && break
+    if (( waited == 2 && ! kicked )); then
+      for name in $AGENTS; do
+        if [[ -z $(agent_pids "$name") ]]; then
+          label=${AGENT_LABELS[$name]}
+          launchctl kickstart "gui/$UID/$label" >/dev/null 2>&1
+        fi
+      done
+      kicked=1
+    fi
+    sleep 0.5
+    (( waited++ ))
+  done
+
+  for name in $AGENTS; do
+    before=${old_pids[$name]}
+    now=$(agent_pids "$name")
+    if [[ -z $now ]]; then
+      print -r -- "  FAIL  $name is not running after ${RESTART_TIMEOUT}s"
+      (( failed++ ))
+    elif ! agent_restarted "$name" "$before"; then
+      print -r -- "  FAIL  $name did not exit within ${RESTART_TIMEOUT}s (pid $now)"
+      (( failed++ ))
+    else
+      print -r -- "  ok    $name running (pid ${before:-none} -> $now)"
+    fi
+  done
+
+  if (( failed )); then
+    print "Not all agents came back. Run 'ucd diag' and check the report."
+    return 1
+  fi
+  print "Done. Copy something on one Mac and paste it on the other,"
+  print "or run 'ucd test' here and 'ucd test --check' on the other Mac."
+}
+
+# --- status ----------------------------------------------------------------
+
+cmd_status() {
+  local last=10m problems=0 name pids lines
+  while (( $# )); do
+    case $1 in
+      --last)
+        (( $# >= 2 )) || die_usage "--last needs a duration such as 10m"
+        last=$2; shift 2 ;;
+      *) die_usage "unknown option for status: $1" ;;
+    esac
+  done
+  [[ $last == [0-9]##[smhd] ]] || die_usage "duration must look like 30s, 10m, 2h or 1d"
+
+  local adv rcv
+  adv=$(handoff_pref ActivityAdvertisingAllowed)
+  rcv=$(handoff_pref ActivityReceivingAllowed)
+  print "Handoff"
+  print -r -- "  advertising  $adv"
+  print -r -- "  receiving    $rcv"
+  [[ $adv == on* && $rcv == on* ]] || (( problems++ ))
+
+  print "Radios"
+  print -r -- "  Bluetooth    $(bluetooth_state)"
+  print -r -- "  Wi-Fi        $(wifi_state)"
+
+  print "Agents"
+  for name in $AGENTS; do
+    pids=$(agent_pids "$name")
+    if [[ -n $pids ]]; then
+      print -r -- "  ok    $name (pid $pids)"
+    else
+      print -r -- "  FAIL  $name not running"
+      (( problems++ ))
+    fi
+  done
+
+  lines=$("$LOG_CMD" show --last "$last" --style compact --predicate \
+    'process == "useractivityd" AND category == "pasteboard-server" AND (eventMessage CONTAINS "Paste V2 Requested from remote" OR eventMessage CONTAINS "Requesting payload" OR eventMessage CONTAINS "with fail:" OR eventMessage CONTAINS "remote available update:")' \
+    2>/dev/null)
+
+  local sent received ok bad offered
+  sent=$(print -r -- "$lines" | grep -c 'Paste V2 Requested from remote')
+  received=$(print -r -- "$lines" | grep -c 'Requesting payload')
+  ok=$(print -r -- "$lines" | grep -c 'with fail: NO')
+  bad=$(print -r -- "$lines" | grep -c 'with fail: YES')
+  offered=$(print -r -- "$lines" | grep -o 'remote available update: [A-Z]*' | tail -1)
+  offered=${offered##*: }
+
+  print "Transfers in the last $last"
+  print -r -- "  other Mac pasted ours   $sent"
+  print -r -- "  we pasted the other's   $received"
+  print -r -- "  paste results           ok $ok, failed $bad"
+  case $offered in
+    YES) print "  remote clipboard        offered now" ;;
+    NO)  print "  remote clipboard        none offered now" ;;
+    *)   print "  remote clipboard        no update in this window" ;;
+  esac
+  (( bad == 0 )) || (( problems++ ))
+
+  (( problems == 0 ))
+}
+
+# --- test ------------------------------------------------------------------
+
+cmd_test() {
+  local check=0
+  while (( $# )); do
+    case $1 in
+      --check) check=1; shift ;;
+      *) die_usage "unknown option for test: $1" ;;
+    esac
+  done
+  if (( check )); then
+    test_check
+  else
+    test_put
+  fi
+}
+
+test_put() {
+  local marker
+  marker="$MARKER_PREFIX-$(short_host)-$(strftime %H%M%S $EPOCHSECONDS)"
+  print -rn -- "$marker" | pbcopy || { print "pbcopy failed"; return 1; }
+  print -r -- "Put $marker on the clipboard."
+  print "Within 2 minutes, on the other Mac: run 'ucd test --check'"
+  print "(or paste into any text field and look for the marker)."
+}
+
+test_check() {
+  local content src stamp self now copied age
+  content=$(pbpaste 2>/dev/null)
+  if [[ $content != (#b)${MARKER_PREFIX}-([A-Za-z0-9-]##)-([0-9](#c6)) ]]; then
+    print "The clipboard holds no ucd marker (content not shown)."
+    print "Run 'ucd test' on the other Mac first, then check again within 2 minutes."
+    return 1
+  fi
+  src=$match[1] stamp=$match[2]
+  self=$(short_host)
+  if [[ $src == $self ]]; then
+    print -r -- "The clipboard holds this Mac's own marker ($content):"
+    print "nothing arrived from the other Mac."
+    return 1
+  fi
+  # Age from the time of day in the marker; the marker carries no date.
+  now=$(( 10#$(strftime %H $EPOCHSECONDS) * 3600 + 10#$(strftime %M $EPOCHSECONDS) * 60 + 10#$(strftime %S $EPOCHSECONDS) ))
+  copied=$(( 10#${stamp[1,2]} * 3600 + 10#${stamp[3,4]} * 60 + 10#${stamp[5,6]} ))
+  age=$(( now - copied ))
+  (( age < 0 )) && (( age += 86400 ))
+  print -r -- "Marker from $src arrived ($content), copied ${age}s ago."
+  if (( age > REMOTE_TTL )); then
+    print "Note: a remote clipboard expires after about 2 minutes; this marker"
+    print "may have been pasted earlier. Run 'ucd test' again for a fresh check."
+  fi
+}
+
+# --- diag ------------------------------------------------------------------
+
+cmd_diag() {
+  (( $# == 0 )) || die_usage "diag takes no options"
+  local dir out f k
+  dir=$(state_dir)
+  mkdir -p -- "$dir" && chmod 700 "$dir" || { print -r -- "cannot create $dir"; return 1; }
+  out="$dir/uc-diag-$(strftime %Y%m%d-%H%M%S $EPOCHSECONDS).txt"
+
+  (
+    umask 077
+    setopt null_glob
+    {
+      print "== ucd $UCD_VERSION diag"
+      sw_vers
+      sysctl -n hw.model
+      strftime '%Y-%m-%d %H:%M:%S %z' $EPOCHSECONDS
+      print "== handoff"
+      for k in ActivityAdvertisingAllowed ActivityReceivingAllowed; do
+        print -r -- "$k=$(defaults -currentHost read "$PREF_DOMAIN" $k 2>/dev/null || print unset)"
+      done
+      print "== radios"
+      print -r -- "Bluetooth: $(bluetooth_state)"
+      print -r -- "Wi-Fi: $(wifi_state)"
+      print "== agents"
+      for k in $AGENTS; do
+        print -r -- "$k: $(agent_pids $k)"
+      done
+      print "== management"
+      profiles status -type enrollment 2>&1
+      for f in /Library/Managed\ Preferences/*.plist /Library/Managed\ Preferences/$USER/*.plist; do
+        [[ -r $f ]] || continue
+        print -r -- "${f:t}"
+        plutil -p "$f" 2>/dev/null \
+          | grep -iE '"[^"]*(clipboard|pasteboard|continuation|handoff|universal|airdrop|activity)[^"]*" =>' \
+          | sed "s|^ *|  |"
+      done
+      print "== system extensions"
+      systemextensionsctl list 2>/dev/null | grep -oE '[a-z0-9-]+(\.[A-Za-z0-9_-]+){2,}' | sort -u
+      print "== useractivityd pasteboard (last 2h)"
+      "$LOG_CMD" show --last 2h --style compact --predicate 'process == "useractivityd" AND category BEGINSWITH "pasteboard" AND (eventMessage CONTAINS "Paste V2" OR eventMessage CONTAINS "Notify client of new remote" OR eventMessage CONTAINS "DATA REQUESTER" OR eventMessage CONTAINS "Pasteboard Sent" OR eventMessage CONTAINS "remote available" OR eventMessage CONTAINS[c] "fail" OR eventMessage CONTAINS[c] "error")' 2>/dev/null | cut -c1-260 | tail -120
+      print "== pboard (last 2h)"
+      "$LOG_CMD" show --last 2h --style compact --predicate 'process == "pboard" AND category BEGINSWITH "pasteboard"' 2>/dev/null | cut -c1-260 | tail -60
+    } >"$out" 2>&1
+    true
+  )
+  # A failing probe inside the report is part of the report, not an error.
+  [[ -s $out ]] || { print -r -- "could not write $out"; return 1; }
+
+  print -r -- "Report written to $out"
+}
+
+# --- main ------------------------------------------------------------------
+
+main() {
+  local cmd=${1:-restart}
+  (( $# )) && shift
+  case $cmd in
+    restart) (( $# == 0 )) || die_usage "restart takes no options"; cmd_restart ;;
+    status) cmd_status "$@" ;;
+    test) cmd_test "$@" ;;
+    diag) cmd_diag "$@" ;;
+    -h|--help|help) usage ;;
+    -V|--version) print "ucd $UCD_VERSION" ;;
+    *) die_usage "unknown command: $cmd" ;;
+  esac
+}
+
+main "$@"
